@@ -1,0 +1,83 @@
+rules_version = '2';
+
+// Every write in this app goes through the Admin SDK in a Next route handler,
+// which bypasses these rules entirely. So this file governs one thing only:
+// what the *browser* SDK may read directly (live progress, delivery lists).
+//
+// Default is deny. Anything not named here is unreachable from a client.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn() && request.auth.token.role == 'admin';
+    }
+
+    function myClientId() {
+      return signedIn() ? request.auth.token.clientId : '';
+    }
+
+    // Claims mirror. A user may see their own row; admins see all.
+    match /users/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow write: if false;
+    }
+
+    // Client orgs. A client may read only its own profile.
+    match /clients/{clientId} {
+      allow read: if isAdmin() || myClientId() == clientId;
+      allow write: if false;
+    }
+
+    match /deliveries/{deliveryId} {
+      // Content is immutable and readable by admins plus the named recipients.
+      allow read: if isAdmin()
+                  || myClientId() in resource.data.recipientClientIds;
+      allow write: if false;
+
+      // Assets are paged to stay under the 1 MiB document ceiling.
+      match /assetPages/{pageId} {
+        allow read: if isAdmin()
+                    || myClientId() in
+                       get(/databases/$(database)/documents/deliveries/$(deliveryId))
+                         .data.recipientClientIds;
+        allow write: if false;
+      }
+
+      // The only client-writable documents in the database. A client may update
+      // its own progress row and nothing else — and only these fields, so it
+      // cannot rewrite expiry, re-point the recipient, or touch another client.
+      match /recipients/{recipientId} {
+        allow read: if isAdmin() || myClientId() == recipientId;
+
+        allow update: if myClientId() == recipientId
+                      && request.resource.data
+                           .diff(resource.data)
+                           .affectedKeys()
+                           .hasOnly(['status', 'progress', 'bytesDone',
+                                     'currentFile', 'error', 'updatedAt'])
+                      && request.resource.data.status in
+                           ['queued', 'downloading', 'verifying',
+                            'completed', 'error', 'canceled']
+                      && request.resource.data.progress is number
+                      && request.resource.data.progress >= 0
+                      && request.resource.data.progress <= 100;
+
+        allow create, delete: if false;
+      }
+    }
+
+    // Credentials. Never readable from a browser, at any role — a leaked read
+    // here would hand out account access and download links.
+    match /activationKeys/{keyHash} {
+      allow read, write: if false;
+    }
+
+    match /shareLinks/{tokenHash} {
+      allow read, write: if false;
+    }
+  }
+}
